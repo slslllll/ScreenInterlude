@@ -1,0 +1,34 @@
+#include <windows.h>
+1 ICON "eye.ico"
+2 ICON "eye-paused.ico"
+1 RT_MANIFEST "app.manifest"
+1 VERSIONINFO
+ FILEVERSION 0,1,74,0
+ PRODUCTVERSION 0,1,74,0
+ FILEOS 0x40004L
+ FILETYPE 1
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "FileDescription", "Screen Interlude\0"
+   VALUE "FileVersion", "0.1.74\0"
+   VALUE "ProductName", "Screen Interlude\0"
+   VALUE "ProductVersion", "0.1.74\0"
+   VALUE "OriginalFilename", "ScreenInterlude.exe\0"
+  END
+  BLOCK "080404B0"
+  BEGIN
+   VALUE "FileDescription", L"\x5C4F\x95F4\x7247\x523B\0"
+   VALUE "FileVersion", "0.1.74\0"
+   VALUE "ProductName", L"\x5C4F\x95F4\x7247\x523B\0"
+   VALUE "ProductVersion", "0.1.74\0"
+   VALUE "OriginalFilename", "ScreenInterlude.exe\0"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x409, 1200, 0x804, 1200
+ END
+END
