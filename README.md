@@ -13,8 +13,8 @@ Screen Interlude is a lightweight break reminder for Windows. It gives you a hea
 
 ## Download and run
 
-1. Download `ScreenInterlude-Windows-x64.exe` from [Releases](https://github.com/slslllll/ScreenInterlude/releases/latest). The app supports 64-bit Windows 10 and Windows 11.
-2. Move the downloaded EXE to a folder you can write to, then run it. Settings opens on the first launch. Right-click the system tray icon to reopen Settings, take a break, or pause reminders.
+1. Download `ScreenInterlude-<version>-Windows-x64.zip` from [Releases](https://github.com/slslllll/ScreenInterlude/releases/latest). The app supports 64-bit Windows 10 and Windows 11.
+2. Extract the ZIP to a folder you can write to, then run `ScreenInterlude.exe`. Settings opens on the first launch. Right-click the system tray icon to reopen Settings, take a break, or pause reminders.
 3. Once the overlay has fully faded in, move the mouse far enough or press a key to dismiss it.
 
 ## Build from source

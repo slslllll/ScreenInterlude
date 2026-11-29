@@ -13,8 +13,8 @@
 
 ## 下载与使用
 
-1. 在 [Releases 页面](https://github.com/slslllll/ScreenInterlude/releases/latest)下载 `ScreenInterlude-Windows-x64.exe`。适用于 Windows 10 和 Windows 11（64 位）。
-2. 将下载的 EXE 放入有写入权限的文件夹，然后直接运行。首次启动会打开设置，之后可随时右键单击系统托盘图标打开设置、立即休息或暂停提醒。
+1. 在 [Releases 页面](https://github.com/slslllll/ScreenInterlude/releases/latest)下载 `ScreenInterlude-<版本号>-Windows-x64.zip`。适用于 Windows 10 和 Windows 11（64 位）。
+2. 将 ZIP 解压到有写入权限的文件夹，然后运行 `ScreenInterlude.exe`。首次启动会打开设置，之后可随时右键单击系统托盘图标打开设置、立即休息或暂停提醒。
 3. 遮罩完全渐入后，鼠标移动足够距离或按键即可退出。
 
 ## 从源码构建
