@@ -11,6 +11,9 @@
 namespace updates {
 using Version=std::array<WORD,4>;
 constexpr wchar_t latestReleasePath[]=L"/repos/slslllll/ScreenInterlude/releases/latest";
+constexpr wchar_t releaseTagPath[]=L"/repos/slslllll/ScreenInterlude/releases/tags/v";
+constexpr wchar_t githubJsonHeaders[]=L"Accept: application/vnd.github+json";
+constexpr size_t releaseMetadataLimit=1024*1024;
 constexpr WORD dailyCheckHour=10;
 constexpr UINT dayMs=24*60*60*1000;
 
@@ -109,30 +112,79 @@ bool parseTag(std::string_view tag,Version& version) {
  return true;
 }
 
-std::string_view releaseTag(std::string_view json) {
- constexpr std::string_view whitespace=" \t\r\n";
- size_t pos=json.find_first_not_of(whitespace);
- if(pos==json.npos||json[pos]!='{')return {};
- int depth=0;
- for(;pos<json.size();++pos) {
-  switch(json[pos]) {
-  case '{':case '[':++depth;break;
-  case '}':case ']':if(--depth<=0)return {};break;
-  case '"': {
-   size_t start=++pos;
-   for(;pos<json.size()&&json[pos]!='"';++pos)if(json[pos]=='\\')++pos;
-   if(pos>=json.size())return {};
-   if(depth!=1||json.substr(start,pos-start)!="tag_name")break;
-   size_t colon=json.find_first_not_of(whitespace,pos+1);
-   if(colon==json.npos||json[colon]!=':')break;
-   size_t quote=json.find_first_not_of(whitespace,colon+1);
-   if(quote==json.npos||json[quote]!='"')return {};
-   size_t end=json.find('"',quote+1);
-   return end==json.npos?std::string_view{}:json.substr(quote+1,end-quote-1);
-  }
-  }
+constexpr std::string_view jsonWhitespace=" \t\r\n";
+
+size_t jsonStringEnd(std::string_view json,size_t quote) {
+ for(size_t pos=quote+1;pos<json.size();++pos) {
+  if(json[pos]=='"')return pos+1;
+  if(json[pos]=='\\')++pos;
  }
- return {};
+ return json.npos;
+}
+
+size_t jsonValueEnd(std::string_view json,size_t start) {
+ if(start>=json.size())return json.npos;
+ char first=json[start];
+ if(first=='"')return jsonStringEnd(json,start);
+ if(first!='{'&&first!='[') {
+  size_t end=json.find_first_of(",}] \t\r\n",start);
+  return end==json.npos?json.size():end;
+ }
+ int depth=1;
+ for(size_t pos=start+1;pos<json.size();++pos) {
+  char ch=json[pos];
+  if(ch=='"') {
+   size_t end=jsonStringEnd(json,pos);
+   if(end==json.npos)return end;
+   pos=end-1;
+  } else if(ch=='{'||ch=='[')++depth;
+  else if((ch=='}'||ch==']')&&!--depth)return pos+1;
+ }
+ return json.npos;
+}
+
+std::string_view jsonMember(std::string_view json,std::string_view member) {
+ size_t pos=json.find_first_not_of(jsonWhitespace);
+ if(pos==json.npos||json[pos]!='{')return {};
+ for(;;) {
+  pos=json.find_first_not_of(jsonWhitespace,pos+1);
+  if(pos==json.npos||json[pos]!='"')return {};
+  size_t end=jsonStringEnd(json,pos);
+  if(end==json.npos)return {};
+  size_t colon=json.find_first_not_of(jsonWhitespace,end);
+  if(colon==json.npos||json[colon]!=':')return {};
+  size_t value=json.find_first_not_of(jsonWhitespace,colon+1);
+  size_t valueEnd=jsonValueEnd(json,value);
+  if(valueEnd==json.npos||valueEnd==value)return {};
+  if(json.substr(pos+1,end-pos-2)==member)return json.substr(value,valueEnd-value);
+  pos=json.find_first_not_of(jsonWhitespace,valueEnd);
+  if(pos==json.npos||json[pos]!=',')return {};
+ }
+}
+
+std::string_view jsonTextMember(std::string_view json,std::string_view member) {
+ auto value=jsonMember(json,member);
+ return value.size()>=2&&value.front()=='"'?value.substr(1,value.size()-2):std::string_view{};
+}
+
+std::string_view releaseTag(std::string_view json) {
+ return jsonTextMember(json,"tag_name");
+}
+
+std::string_view uploadedAsset(std::string_view json,std::string_view filename) {
+ auto assets=jsonMember(json,"assets");
+ if(assets.empty()||assets.front()!='[')return {};
+ size_t pos=0;
+ for(;;) {
+  pos=assets.find_first_not_of(jsonWhitespace,pos+1);
+  if(pos==assets.npos||assets[pos]!='{')return {};
+  size_t end=jsonValueEnd(assets,pos);
+  if(end==assets.npos)return {};
+  auto asset=assets.substr(pos,end-pos);
+  if(jsonTextMember(asset,"name")==filename&&jsonTextMember(asset,"state")=="uploaded")return asset;
+  pos=assets.find_first_not_of(jsonWhitespace,end);
+  if(pos==assets.npos||assets[pos]!=',')return {};
+  }
 }
 
 enum class Status { Found, NoRelease, Failed };
@@ -170,7 +222,7 @@ bool getHttps(const wchar_t* server,const wchar_t* path,const wchar_t* headers,
 Result latestRelease() {
  DWORD code=0;
  std::string response;
- if(!getHttps(L"api.github.com",latestReleasePath,L"Accept: application/vnd.github+json",1024*1024,response,code))return {};
+ if(!getHttps(L"api.github.com",latestReleasePath,githubJsonHeaders,releaseMetadataLimit,response,code))return {};
  if(code==404)return {Status::NoRelease};
  if(code!=200)return {};
  Version version{};

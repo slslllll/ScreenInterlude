@@ -18,10 +18,19 @@ int selfTest() {
  check(tag==updates::Version{0,1,100,0}&&tag>updates::Version{0,1,72,0});
  check(updates::parseTag("0.1.72",tag)&&tag==updates::Version{0,1,72,0});
  check(!updates::parseTag("v0.1.72-beta",tag)&&!updates::parseTag("v0.1.65536",tag));
- check(formatVersionMessage(Text::UpToDate,{0,1,74,0})==L"Your current version 0.1.74 is up to date.");
- check(formatVersionMessage(Text::NewVersionAvailable,{0,1,75,0})==L"Version 0.1.75 is available. Update now?");
- check(!updates::verifySignature("MZ",std::string(updates::signatureSize,'\0')));
+ check(formatVersionMessage(Text::UpToDate,{0,1,75,0})==L"Your current version 0.1.75 is up to date.");
+ check(formatVersionMessage(Text::NewVersionAvailable,{0,1,76,0})==L"Version 0.1.76 is available. Update now?");
  check(updates::releaseTag(R"({"assets":[{"tag_name":"v9.9.9"}]})").empty());
+ const auto updateAsset=updates::uploadedAsset(R"({"assets":[
+  {"name":"ScreenInterlude-Windows-x64.exe","state":"starter","digest":null},
+  {"name":"ScreenInterlude-0.1.76-Windows-x64.zip","state":"uploaded","digest":"sha256:unrelated"},
+  {"label":"A {\"label\"}","name":"ScreenInterlude-Windows-x64.exe","state":"uploaded",
+   "digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}]})",updates::updateAssetName);
+ const auto digest=updates::sha256Bytes(updates::jsonTextMember(updateAsset,"digest"));
+ check(digest.size()==updates::sha256Size&&updates::verifySha256("abc",digest));
+ check(!updates::verifySha256("abcd",digest)&&updates::sha256Bytes("sha256:short").empty());
+ check(updates::uploadedAsset(R"({"assets":[{"name":"ScreenInterlude-Windows-x64.exe","state":"starter"}]})",
+  updates::updateAssetName).empty());
  check(languageForWindowsUI(0x0804)==Language::SimplifiedChinese);
  check(languageForWindowsUI(0x1004)==Language::SimplifiedChinese);
  check(languageForWindowsUI(0x0404)==Language::English);

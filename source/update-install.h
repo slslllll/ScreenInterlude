@@ -1,14 +1,14 @@
 #pragma once
 
 #include "update-check.h"
-#include "update-public-key.h"
 #include <bcrypt.h>
 #include <cstring>
 #include <iterator>
 
 namespace updates {
 constexpr size_t executableLimit=16*1024*1024;
-constexpr size_t signatureSize=64;
+constexpr size_t sha256Size=32;
+constexpr char updateAssetName[]="ScreenInterlude-Windows-x64.exe";
 constexpr wchar_t stagePrefix[]=L".screen-interlude-update-";
 
 struct Handle {
@@ -34,7 +34,7 @@ bool isStageFor(const std::wstring& stage,const std::wstring& target) {
 
 void discardStage(const std::wstring& stage) {
  if(stage.empty())return;
- for(const wchar_t* file:{L"\\next.exe",L"\\next.sig",L"\\resume.bin",L"\\helper.exe"})
+ for(const wchar_t* file:{L"\\next.exe",L"\\next.sha256",L"\\resume.bin",L"\\helper.exe"})
   DeleteFileW((stage+file).c_str());
  RemoveDirectoryW(stage.c_str());
 }
@@ -63,46 +63,60 @@ bool isX64Executable(std::string_view bytes) {
  return offset<=bytes.size()-6&&bytes.substr(offset,6)==std::string_view("PE\0\0\x64\x86",6);
 }
 
-bool verifySignature(std::string_view bytes,std::string_view signature) {
- if(bytes.size()>executableLimit||signature.size()!=signatureSize)return false;
- struct Algorithm {
-  BCRYPT_ALG_HANDLE value=nullptr;
-  ~Algorithm(){if(value)BCryptCloseAlgorithmProvider(value,0);}
- } sha,ec;
- struct Key {
-  BCRYPT_KEY_HANDLE value=nullptr;
-  ~Key(){if(value)BCryptDestroyKey(value);}
- } key;
- if(BCryptOpenAlgorithmProvider(&sha.value,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0||
-  BCryptOpenAlgorithmProvider(&ec.value,BCRYPT_ECDSA_P256_ALGORITHM,nullptr,0)<0)return false;
- struct PublicBlob {
-  BCRYPT_ECCKEY_BLOB header{BCRYPT_ECDSA_PUBLIC_P256_MAGIC,32};
-  BYTE point[sizeof(publisherPublicKey)]{};
- } blob;
- memcpy(blob.point,publisherPublicKey,sizeof(blob.point));
- if(BCryptImportKeyPair(ec.value,nullptr,BCRYPT_ECCPUBLIC_BLOB,&key.value,
-  reinterpret_cast<BYTE*>(&blob),sizeof(blob),0)<0)return false;
- BYTE digest[32]{};
- auto data=[](std::string_view text){return reinterpret_cast<BYTE*>(const_cast<char*>(text.data()));};
- return BCryptHash(sha.value,nullptr,0,data(bytes),ULONG(bytes.size()),digest,sizeof(digest))>=0&&
-  BCryptVerifySignature(key.value,nullptr,digest,sizeof(digest),data(signature),ULONG(signature.size()),0)>=0;
+std::string sha256Bytes(std::string_view digest) {
+ constexpr std::string_view prefix="sha256:";
+ if(digest.size()!=prefix.size()+2*sha256Size||digest.substr(0,prefix.size())!=prefix)return {};
+ digest.remove_prefix(prefix.size());
+ auto nibble=[](char ch) {
+  if(ch>='0'&&ch<='9')return ch-'0';
+  if(ch>='a'&&ch<='f')return ch-'a'+10;
+  if(ch>='A'&&ch<='F')return ch-'A'+10;
+  return -1;
+ };
+ std::string bytes(sha256Size,'\0');
+ for(size_t i=0;i<bytes.size();++i) {
+  int high=nibble(digest[2*i]), low=nibble(digest[2*i+1]);
+  if(high<0||low<0)return {};
+  bytes[i]=char(high*16+low);
+ }
+ return bytes;
+}
+
+bool verifySha256(std::string_view bytes,std::string_view expected) {
+ if(bytes.size()>executableLimit||expected.size()!=sha256Size)return false;
+ BCRYPT_ALG_HANDLE sha=nullptr;
+ if(BCryptOpenAlgorithmProvider(&sha,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)return false;
+ BYTE digest[sha256Size]{};
+ auto* data=reinterpret_cast<BYTE*>(const_cast<char*>(bytes.data()));
+ auto status=BCryptHash(sha,nullptr,0,data,ULONG(bytes.size()),digest,sizeof(digest));
+ BCryptCloseAlgorithmProvider(sha,0);
+ return status>=0&&memcmp(digest,expected.data(),sizeof(digest))==0;
 }
 
 enum class Download { Ready, MissingAssets, Failed };
 
 Download downloadUpdate(const std::wstring& stage,const Version& latest) {
- const std::wstring base=L"/slslllll/ScreenInterlude/releases/download/v"+versionText(latest)+L"/ScreenInterlude-Windows-x64";
- std::string signature, executable;
+ const auto version=versionText(latest);
+ std::string metadata;
  DWORD status=0;
- if(!getHttps(L"github.com",(base+L".sig").c_str(),nullptr,signatureSize,signature,status))return Download::Failed;
+ if(!getHttps(L"api.github.com",(releaseTagPath+version).c_str(),githubJsonHeaders,
+  releaseMetadataLimit,metadata,status))return Download::Failed;
  if(status==404)return Download::MissingAssets;
- if(status!=200||signature.size()!=signatureSize)return Download::Failed;
- if(!getHttps(L"github.com",(base+L".exe").c_str(),nullptr,executableLimit,executable,status))return Download::Failed;
+ Version published{};
+ if(status!=200||!parseTag(releaseTag(metadata),published)||published!=latest)return Download::Failed;
+ auto asset=uploadedAsset(metadata,updateAssetName);
+ if(asset.empty())return Download::MissingAssets;
+ const auto digest=sha256Bytes(jsonTextMember(asset,"digest"));
+ if(digest.empty())return Download::Failed;
+ const std::wstring path=L"/slslllll/ScreenInterlude/releases/download/v"+version+L"/"+
+  std::wstring(std::begin(updateAssetName),std::end(updateAssetName)-1);
+ std::string executable;
+ if(!getHttps(L"github.com",path.c_str(),nullptr,executableLimit,executable,status))return Download::Failed;
  if(status==404)return Download::MissingAssets;
- if(status!=200||!isX64Executable(executable)||!verifySignature(executable,signature))return Download::Failed;
+ if(status!=200||!isX64Executable(executable)||!verifySha256(executable,digest))return Download::Failed;
  std::wstring candidate=stage+L"\\next.exe";
  if(!writeFile(candidate,executable.data(),DWORD(executable.size()))||fileVersion(candidate.c_str())!=latest||
-  !writeFile(stage+L"\\next.sig",signature.data(),DWORD(signature.size())))return Download::Failed;
+  !writeFile(stage+L"\\next.sha256",digest.data(),DWORD(digest.size())))return Download::Failed;
  return Download::Ready;
 }
 
@@ -170,10 +184,10 @@ int applyUpdate(const std::wstring& helper,const wchar_t* filename,HANDLE parent
 
  const std::wstring candidate=stage+L"next.exe", backup=stage+L"previous.exe";
  const auto original=fileVersion(target.c_str());
- std::string executable, signature;
+ std::string executable, digest;
  const bool verified=original!=Version{}&&readFile(candidate,executableLimit,executable)&&
-  readFile(stage+L"next.sig",signatureSize,signature)&&isX64Executable(executable)&&
-  verifySignature(executable,signature)&&fileVersion(candidate.c_str())>original;
+  readFile(stage+L"next.sha256",sha256Size,digest)&&isX64Executable(executable)&&
+  verifySha256(executable,digest)&&fileVersion(candidate.c_str())>original;
  if(verified&&ReplaceFileW(target.c_str(),candidate.c_str(),backup.c_str(),0,nullptr,nullptr)&&
   launchAfterUpdate(target,work,true)) {
   DeleteFileW(backup.c_str());

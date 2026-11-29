@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ScreenInterlude VERSION 0.1.74 LANGUAGES CXX RC)
+project(ScreenInterlude VERSION 0.1.75 LANGUAGES CXX RC)
 add_executable(EyeRest WIN32 main.cpp app.rc)
 set_target_properties(EyeRest PROPERTIES OUTPUT_NAME ScreenInterlude)
 option(EYEREST_DIAGNOSTICS "Include diagnostic commands" OFF)

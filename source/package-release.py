@@ -9,7 +9,7 @@ MEMBERS = (
     'source/app.rc', 'source/build-gcc.ps1', 'source/diagnostics.inc', 'source/eye.ico',
     'source/eye-paused.ico', 'source/localization.h', 'source/main.cpp', 'source/package-release.py',
     'source/strings.en.inc', 'source/strings.zh-CN.inc', 'source/update-check.h',
-    'source/update-install.h', 'source/update-public-key.h', 'source/sign-release.ps1',
+    'source/update-install.h',
 )
 
 
@@ -84,6 +84,10 @@ def package(root):
             f'Release files differ. Extra: {sorted(actual - set(MEMBERS))}; missing: {sorted(set(MEMBERS) - actual)}.')
 
     archive = root.with_name(root.name + '-Windows-x64.zip')
+    assets = root.with_name(root.name + '-release-assets')
+    assets.mkdir(exist_ok=True)
+    update = assets / 'ScreenInterlude-Windows-x64.exe'
+    require(all(path == update for path in assets.iterdir()), 'Unexpected release asset.')
     with TemporaryDirectory(prefix='screen-interlude-package-', dir=root.parent) as temp:
         candidate = Path(temp) / archive.name
         with zipfile.ZipFile(candidate, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as zipped:
@@ -93,8 +97,12 @@ def package(root):
             require(zipped.testzip() is None and set(zipped.namelist()) == {f'{root.name}/{n}' for n in MEMBERS},
                     'Invalid ZIP contents.')
             require(zipped.read(f'{root.name}/ScreenInterlude.exe') == binary, 'The packaged executable differs.')
+        update_candidate = Path(temp) / update.name
+        update_candidate.write_bytes(binary)
         candidate.replace(archive)
+        update_candidate.replace(update)
     print(archive)
+    print(update)
 
 
 if __name__ == '__main__':

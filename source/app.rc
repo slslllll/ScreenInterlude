@@ -3,8 +3,8 @@
 2 ICON "eye-paused.ico"
 1 RT_MANIFEST "app.manifest"
 1 VERSIONINFO
- FILEVERSION 0,1,74,0
- PRODUCTVERSION 0,1,74,0
+ FILEVERSION 0,1,75,0
+ PRODUCTVERSION 0,1,75,0
  FILEOS 0x40004L
  FILETYPE 1
 BEGIN
@@ -13,17 +13,17 @@ BEGIN
   BLOCK "040904B0"
   BEGIN
    VALUE "FileDescription", "Screen Interlude\0"
-   VALUE "FileVersion", "0.1.74\0"
+   VALUE "FileVersion", "0.1.75\0"
    VALUE "ProductName", "Screen Interlude\0"
-   VALUE "ProductVersion", "0.1.74\0"
+   VALUE "ProductVersion", "0.1.75\0"
    VALUE "OriginalFilename", "ScreenInterlude.exe\0"
   END
   BLOCK "080404B0"
   BEGIN
    VALUE "FileDescription", L"\x5C4F\x95F4\x7247\x523B\0"
-   VALUE "FileVersion", "0.1.74\0"
+   VALUE "FileVersion", "0.1.75\0"
    VALUE "ProductName", L"\x5C4F\x95F4\x7247\x523B\0"
-   VALUE "ProductVersion", "0.1.74\0"
+   VALUE "ProductVersion", "0.1.75\0"
    VALUE "OriginalFilename", "ScreenInterlude.exe\0"
   END
  END
