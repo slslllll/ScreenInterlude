@@ -8,7 +8,6 @@
 namespace updates {
 constexpr size_t executableLimit=16*1024*1024;
 constexpr size_t sha256Size=32;
-constexpr char updateAssetName[]="ScreenInterlude-Windows-x64.exe";
 constexpr wchar_t stagePrefix[]=L".screen-interlude-update-";
 
 struct Handle {
@@ -95,27 +94,20 @@ bool verifySha256(std::string_view bytes,std::string_view expected) {
 
 enum class Download { Ready, MissingAssets, Failed };
 
-Download downloadUpdate(const std::wstring& stage,const Version& latest) {
- const auto version=versionText(latest);
- std::string metadata;
- DWORD status=0;
- if(!getHttps(L"api.github.com",(releaseTagPath+version).c_str(),githubJsonHeaders,
-  releaseMetadataLimit,metadata,status))return Download::Failed;
- if(status==404)return Download::MissingAssets;
- Version published{};
- if(status!=200||!parseTag(releaseTag(metadata),published)||published!=latest)return Download::Failed;
- auto asset=uploadedAsset(metadata,updateAssetName);
- if(asset.empty())return Download::MissingAssets;
- const auto digest=sha256Bytes(jsonTextMember(asset,"digest"));
+Download downloadUpdate(const std::wstring& stage,const Result& release) {
+ if(!release.tag[0])return Download::MissingAssets;
+ const auto digest=sha256Bytes(release.digest);
  if(digest.empty())return Download::Failed;
- const std::wstring path=L"/slslllll/ScreenInterlude/releases/download/v"+version+L"/"+
-  std::wstring(std::begin(updateAssetName),std::end(updateAssetName)-1);
+ const std::string_view tag=release.tag;
+ const std::wstring path=L"/slslllll/ScreenInterlude/releases/download/"+std::wstring(tag.begin(),tag.end())+
+  L"/"+std::wstring(std::begin(updateAssetName),std::end(updateAssetName)-1);
+ DWORD status=0;
  std::string executable;
  if(!getHttps(L"github.com",path.c_str(),nullptr,executableLimit,executable,status))return Download::Failed;
  if(status==404)return Download::MissingAssets;
  if(status!=200||!isX64Executable(executable)||!verifySha256(executable,digest))return Download::Failed;
  std::wstring candidate=stage+L"\\next.exe";
- if(!writeFile(candidate,executable.data(),DWORD(executable.size()))||fileVersion(candidate.c_str())!=latest||
+ if(!writeFile(candidate,executable.data(),DWORD(executable.size()))||fileVersion(candidate.c_str())!=release.version||
   !writeFile(stage+L"\\next.sha256",digest.data(),DWORD(digest.size())))return Download::Failed;
  return Download::Ready;
 }

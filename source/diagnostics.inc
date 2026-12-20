@@ -15,6 +15,14 @@ int selfTest() {
  updates::Version tag{};
  check(updates::parseTag(updates::releaseTag(R"({"body":"mentions \"tag_name\"",
   "assets":[{"tag_name":"v9.9.9"}],"tag_name" : "v0.1.100"})"),tag));
+ const auto release=updates::parseRelease(R"({"tag_name":"v0.1.80","assets":[{"state":"uploaded","name":"ScreenInterlude-Windows-x64.exe","digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}]})");
+ check(release.status==updates::Status::Found&&release.version==updates::Version{0,1,80,0}&&
+  std::string_view(release.tag)=="v0.1.80"&&updates::verifySha256("abc",updates::sha256Bytes(release.digest)));
+ auto missing=updates::parseRelease(R"({"tag_name":"v0.1.80","assets":[]})");
+ check(missing.status==updates::Status::Found&&updates::downloadUpdate(L"",missing)==updates::Download::MissingAssets);
+ auto invalid=release;
+ invalid.digest[7]='!';
+ check(updates::downloadUpdate(L"",invalid)==updates::Download::Failed);
  check(tag==updates::Version{0,1,100,0}&&tag>updates::Version{0,1,72,0});
  check(updates::parseTag("0.1.72",tag)&&tag==updates::Version{0,1,72,0});
  check(!updates::parseTag("v0.1.72-beta",tag)&&!updates::parseTag("v0.1.65536",tag));
@@ -53,9 +61,10 @@ int selfTest() {
  noticeKind=NoticeKind::DeferredTest;
  check(toastTitle(titleOptions)==L"休息已延后（最多37分钟）（测试）");
  noticeKind=NoticeKind::Missed;
- check(toastTitle(titleOptions)==L"未休息");
+ toastMissedCount=2;
+ check(toastTitle(titleOptions)==L"已连续 2 次未休息");
  noticeKind=NoticeKind::MissedTest;
- check(toastTitle(titleOptions)==L"未休息（测试）");
+ check(toastTitle(titleOptions)==L"已连续 1 次未休息（测试）");
  noticeKind=NoticeKind::Regular;
  cfg.language=Language::SimplifiedChinese;
  check(wcscmp(tr(Text::TestMissedNotice),L"测试未休息提示")==0);
@@ -274,7 +283,8 @@ int smokeTest(HINSTANCE h,bool first) {
  testMode=true;int result=0;
  if(!writeStartupTarget(L""))return 10;
  if(first&&(cfg.work!=30||cfg.rest!=60||cfg.idle!=10||!cfg.fullscreenIdleExempt||cfg.preview!=60||cfg.opacity!=80||cfg.fadeIn!=10000||
-  cfg.fadeOut!=2000||cfg.maxDelay!=10||!cfg.missedNotice||cfg.loginNotice||cfg.toastIn!=2000||cfg.toastOut!=1000||cfg.toastHold!=5))return 11;
+  cfg.fadeOut!=2000||cfg.maxDelay!=10||!cfg.missedNotice||cfg.loginNotice||!cfg.autoCheckUpdates||
+  cfg.toastIn!=2000||cfg.toastOut!=1000||cfg.toastHold!=5))return 11;
  std::wstring initialHistory=breakResults();
  cfg.fadeIn=500;
  cfg.fadeOut=500;
@@ -462,6 +472,12 @@ int smokeTest(HINSTANCE h,bool first) {
  cancelPreview();
  cfg.fadeIn=0;
  cfg.preview=60;
+ showPreview(dueAt-5000);
+ if(!toast||!handleFullscreenReminder(dueAt-4000,true)||toast||phase!=Phase::Preview||
+  !fullscreenWaiting||nextRestAt()!=dueAt)return 177;
+ if(handleFullscreenReminder(dueAt-3000,false)||fullscreenWaiting||
+  reminderAction(dueAt-3000)!=ReminderAction::Wait||reminderAction(dueAt)!=ReminderAction::Rest)return 178;
+ cancelPreview();
  if(!handleFullscreenReminder(dueAt-1000,true)||toast||fullscreenDeferredAt||!fullscreenWaiting)return 95;
  if(!handleFullscreenReminder(dueAt,true)||!toast||!isDeferredNotice()||fullscreenDeferredAt!=dueAt)return 111;
  if(!handleFullscreenReminder(dueAt+1,false)||masks.empty()||phase!=Phase::Rest||toast||previewRestAt)return 96;
@@ -718,8 +734,17 @@ int smokeTest(HINSTANCE h,bool first) {
    CompareStringOrdinal(readStartupTarget().c_str(),-1,otherStartup.c_str(),-1,TRUE)!=CSTR_EQUAL)return 76;
   Language selectedLanguage=cfg.language==Language::English?Language::SimplifiedChinese:Language::English;
   if(SendDlgItemMessageW(settingsList,languageId,CB_GETCOUNT,0,0)!=2)return 78;
+  SetDlgItemTextW(settingsList,106,L"78");
   SendDlgItemMessageW(settingsList,languageId,CB_SETCURSEL,WPARAM(selectedLanguage),0);
-  SendMessageW(settings,WM_COMMAND,IDOK,0);
+  SendMessageW(settingsList,WM_COMMAND,MAKEWPARAM(languageId,CBN_SELCHANGE),
+   reinterpret_cast<LPARAM>(GetDlgItem(settingsList,languageId)));
+  wchar_t storedLocale[16]{};
+  GetPrivateProfileStringW(L"EyeRest",L"Language",L"",storedLocale,16,ini.c_str());
+  int opacityDraft=0;
+  if(wcscmp(storedLocale,languageKey(selectedLanguage))||
+   GetPrivateProfileIntW(L"EyeRest",L"OpacityPercent",0,ini.c_str())!=77||
+   cfg.opacity!=77||!readField(fields[5],opacityDraft)||opacityDraft!=78||!settingsChanged())return 79;
+  SetDlgItemTextW(settingsList,106,L"77");
   wchar_t settingsTitle[64]{}, languageLabel[32]{};
   GetWindowTextW(settings,settingsTitle,64);
   GetDlgItemTextW(settingsList,languageLabelId,languageLabel,32);
@@ -749,13 +774,18 @@ int smokeTest(HINSTANCE h,bool first) {
   if((advancedStyle&(BS_TYPEMASK|BS_PUSHLIKE))!=(BS_AUTOCHECKBOX|BS_PUSHLIKE))return 69;
   if(settingsAdvanced||visibleStyle(displayHeading)||visibleStyle(otherHeading)||
    !rowsInOrder({restHeading,101,102,fullscreenId,maxDelayId,missedNoticeId,previewHeading,104,runningHeading,
-    languageLabelId,startupId,aboutHeading,autoUpdateId,versionId}))
+    languageLabelId,startupId,aboutHeading,versionId,autoUpdateId}))
    return 61;
   RECT updateCheck{}, updateButton{}, versionLine{};
   if(!GetWindowRect(GetDlgItem(settingsList,autoUpdateId),&updateCheck)||
    !GetWindowRect(GetDlgItem(settingsList,checkUpdateId),&updateButton)||
    !GetWindowRect(GetDlgItem(settingsList,versionId),&versionLine)||
-   updateCheck.right>=updateButton.left||updateCheck.top!=updateButton.top||versionLine.top<updateButton.bottom)return 174;
+   versionLine.right>=updateButton.left||versionLine.top<updateButton.top||versionLine.bottom>updateButton.bottom||
+   updateCheck.top<updateButton.bottom||updateCheck.right!=updateButton.right)return 174;
+  for(int id:{fullscreenId,fullscreenIdleId,missedNoticeId,startupId,loginNoticeId,autoUpdateId}) {
+   auto style=GetWindowLongPtrW(GetDlgItem(settingsList,id),GWL_STYLE);
+   if((style&(BS_LEFTTEXT|BS_CENTER))!=(BS_LEFTTEXT|BS_LEFT))return 174;
+  }
   wchar_t versionLabel[80]{};
   GetDlgItemTextW(settingsList,versionId,versionLabel,80);
   if(currentVersion()==updates::Version{}||currentVersionCaption()!=versionLabel||
@@ -774,7 +804,7 @@ int smokeTest(HINSTANCE h,bool first) {
    IsRectEmpty(&fullscreenIdleGuide)||
    !rowsInOrder({restHeading,101,102,103,fullscreenIdleId,fullscreenId,maxDelayId,missedNoticeId,previewHeading,104,
     displayHeading,106,107,108,109,111,110,otherHeading,105,runningHeading,languageLabelId,startupId,
-    aboutHeading,autoUpdateId,versionId}))return 62;
+    aboutHeading,versionId,autoUpdateId}))return 62;
   RECT normalList{};
   GetClientRect(settingsList,&normalList);
   for(const Field& f:fields) {
@@ -851,8 +881,9 @@ int smokeTest(HINSTANCE h,bool first) {
   GetWindowRect(GetDlgItem(settingsList,versionId),&versionLine);
   GetWindowRect(GetDlgItem(settingsList,autoUpdateId),&updateCheck);
   GetWindowRect(GetDlgItem(settingsList,checkUpdateId),&updateButton);
-  if(updateCheck.top<listBounds.top||updateCheck.top!=updateButton.top||updateCheck.right>=updateButton.left||
-   updateButton.right>listBounds.right||versionLine.top<updateButton.bottom||versionLine.bottom>listBounds.bottom)return 174;
+  if(updateButton.top<listBounds.top||versionLine.top<updateButton.top||versionLine.bottom>updateButton.bottom||
+   versionLine.right>=updateButton.left||updateCheck.top<updateButton.bottom||
+   updateCheck.right!=updateButton.right||updateCheck.bottom>listBounds.bottom)return 174;
   RECT field{}, area{}, client{};
   GetClientRect(settings,&client);
   MapWindowPoints(nullptr,settings,reinterpret_cast<POINT*>(&listBounds),2);
@@ -919,6 +950,9 @@ int smokeTest(HINSTANCE h,bool first) {
   GetClientRect(settingsList,&area);
 
   SendMessageW(settingsList,WM_VSCROLL,SB_TOP,0);
+  RECT firstAtTop{},lastAtTop{};
+  GetWindowRect(GetDlgItem(settingsList,101),&firstAtTop);
+  GetWindowRect(GetDlgItem(settingsList,autoUpdateId),&lastAtTop);
   unsigned layoutBefore=settingsLayoutCount;
   for(int i=0;i<4;++i) {
    SendMessageW(settings,WM_MOUSEWHEEL,MAKEWPARAM(0,WHEEL_DELTA),0);
@@ -926,9 +960,13 @@ int smokeTest(HINSTANCE h,bool first) {
   }
   if(settingsScroll||layoutBefore!=settingsLayoutCount)return 121;
   SendMessageW(settings,WM_MOUSEWHEEL,MAKEWPARAM(0,WORD(-WHEEL_DELTA)),0);
-  if(settingsScroll<=0||settingsLayoutCount!=layoutBefore+1)return 122;
+  if(settingsScroll<=0||settingsLayoutCount!=layoutBefore)return 122;
   SendMessageW(settingsList,WM_VSCROLL,SB_BOTTOM,0);
   int bottom=settingsScroll;
+  RECT firstAtBottom{},lastAtBottom{};
+  GetWindowRect(GetDlgItem(settingsList,101),&firstAtBottom);
+  GetWindowRect(GetDlgItem(settingsList,autoUpdateId),&lastAtBottom);
+  if(firstAtTop.top-firstAtBottom.top!=bottom||lastAtTop.top-lastAtBottom.top!=bottom)return 189;
   layoutBefore=settingsLayoutCount;
   for(int i=0;i<4;++i) {
    SendMessageW(settings,WM_MOUSEWHEEL,MAKEWPARAM(0,WORD(-WHEEL_DELTA)),0);
@@ -1006,11 +1044,11 @@ int smokeTest(HINSTANCE h,bool first) {
   DWORD originalCheckDay=cfg.nextUpdateCheckDay;
   if(!originalCheckDay)return 176;
   scheduledUpdateCheck=true;
-  showUpdateResult(updates::Status::Failed,{});
+  showUpdateResult({});
   readConfig();
   if(scheduledUpdateCheck||!failedUpdateDay||cfg.nextUpdateCheckDay!=originalCheckDay)return 176;
   scheduledUpdateCheck=true;
-  showUpdateResult(updates::Status::NoRelease,{});
+  showUpdateResult({updates::Status::NoRelease});
   DWORD persistedCheckDay=cfg.nextUpdateCheckDay;
   readConfig();
   if(scheduledUpdateCheck||failedUpdateDay||persistedCheckDay<=originalCheckDay||cfg.nextUpdateCheckDay!=persistedCheckDay)return 176;
@@ -1040,8 +1078,10 @@ int smokeTest(HINSTANCE h,bool first) {
    SendMessageW(languageDraft,CB_SETCURSEL,WPARAM(draftRow),0);
    if(!(GetWindowLongPtrW(GetDlgItem(settings,defaultsId),GWL_STYLE)&WS_VISIBLE))return 114;
    unsigned beforeDefaults=settingsLayoutCount;
+   SendDlgItemMessageW(settingsList,autoUpdateId,BM_SETCHECK,BST_UNCHECKED,0);
    SendMessageW(settings,WM_COMMAND,MAKEWPARAM(defaultsId,BN_CLICKED),0);
-   if(SendMessageW(languageDraft,CB_GETCURSEL,0,0)!=draftRow||settingsLayoutCount!=beforeDefaults+1)return 114;
+   if(SendMessageW(languageDraft,CB_GETCURSEL,0,0)!=draftRow||settingsLayoutCount!=beforeDefaults+1||
+    !settingsChecked(autoUpdateId))return 114;
    int defaultWork=0;
    if(!readField(fields[0],defaultWork)||defaultWork!=30||cfg.work!=37||!settingsChanged())result=100;
   }
@@ -1173,6 +1213,30 @@ int smokeTest(HINSTANCE h,bool first) {
  handleActivity(false,&enoughMovement);
  if(toast||idleLatched||!activityInputRegistered||eyeUseStart<beforeInput||
   nextRestAt()!=eyeUseStart+workIntervalMs()||lastActivityAt!=eyeUseStart)return 167;
+ // Re-registering input after an update must preserve the restored activity clock.
+ setActivityInput(false);
+ lastActivityAt=1234;
+ refreshWorkTimer();
+ if(lastActivityAt!=1234||!watchingActivity)return 190;
+ cfg.fullscreenIdleExempt=false;
+ cfg.idle=1;
+ auto inputTime=now();
+ if(inputTime>idleLimitMs()) {
+  lastActivityAt=inputTime-idleLimitMs();
+  scheduledRestAt=inputTime+5000;
+  cfg.preview=0;
+  eyeUseStart=lastActivityAt;
+  handleActivity(true,nullptr);
+  if(nextRestAt()!=lastActivityAt+workIntervalMs()||eyeUseStart!=lastActivityAt||idleLatched)return 191;
+ }
+ // Process the outbound point even when the next message has already returned to the anchor.
+ workPointer.anchor={0,0};
+ workPointer.dpi=96;
+ POINT beyond{cfg.mouse+1,0}, back{0,0};
+ handleActivity(false,&beyond);
+ if(workPointer.anchor.x!=beyond.x)return 192;
+ handleActivity(false,&back);
+ if(workPointer.anchor.x!=0)return 192;
  HWND settingsToClose=settings;
  HWND testsToClose=testWindow;
  SendMessageW(settings,WM_SYSCOMMAND,SC_CLOSE,0);

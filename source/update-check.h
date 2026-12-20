@@ -11,7 +11,7 @@
 namespace updates {
 using Version=std::array<WORD,4>;
 constexpr wchar_t latestReleasePath[]=L"/repos/slslllll/ScreenInterlude/releases/latest";
-constexpr wchar_t releaseTagPath[]=L"/repos/slslllll/ScreenInterlude/releases/tags/v";
+constexpr char updateAssetName[]="ScreenInterlude-Windows-x64.exe";
 constexpr wchar_t githubJsonHeaders[]=L"Accept: application/vnd.github+json";
 constexpr size_t releaseMetadataLimit=1024*1024;
 constexpr WORD dailyCheckHour=10;
@@ -188,7 +188,26 @@ std::string_view uploadedAsset(std::string_view json,std::string_view filename) 
 }
 
 enum class Status { Found, NoRelease, Failed };
-struct Result {Status status=Status::Failed; Version version{};};
+struct Result {
+ Status status=Status::Failed;
+ Version version{};
+ char tag[32]{};
+ char digest[sizeof("sha256:")+64]{};
+};
+
+Result parseRelease(std::string_view json) {
+ Result result;
+ auto tag=releaseTag(json);
+ if(tag.size()>=sizeof(result.tag)||!parseTag(tag,result.version))return {};
+ result.status=Status::Found;
+ auto asset=uploadedAsset(json,updateAssetName);
+ if(!asset.empty()) {
+  tag.copy(result.tag,tag.size());
+  auto digest=jsonTextMember(asset,"digest");
+  if(digest.size()==sizeof(result.digest)-1)digest.copy(result.digest,digest.size());
+ }
+ return result;
+}
 
 struct HttpHandle {
  HINTERNET value;
@@ -225,8 +244,6 @@ Result latestRelease() {
  if(!getHttps(L"api.github.com",latestReleasePath,githubJsonHeaders,releaseMetadataLimit,response,code))return {};
  if(code==404)return {Status::NoRelease};
  if(code!=200)return {};
- Version version{};
- if(!parseTag(releaseTag(response),version))return {};
- return {Status::Found,version};
+ return parseRelease(response);
 }
 }

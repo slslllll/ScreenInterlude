@@ -2,23 +2,25 @@
 
 **English** · [简体中文](README.cn.md)
 
-Screen Interlude is a lightweight break reminder for Windows. It gives you a heads-up before each break, then fades in a screen overlay to remind you to look away.
+Screen Interlude is a lightweight break reminder for Windows. A translucent overlay gradually dims the screen to ease the transition into a break. When you are ready to resume work, move the mouse or press a key to fade out the overlay.
 
 ## Features
 
-- **Custom break reminders.** Set the break interval, break goal, and how early you get a notice. Advanced settings let you adjust opacity, fade durations, and how long notices stay visible.
-- **Full-screen and idle options.** Delay breaks in full-screen apps and start the break when you leave full screen. The timer can stop after inactivity and start a new interval when you return. You can also keep the timer running in full screen without input.
-- **Break history.** Select the health summary in the tray menu to see up to 20 recent breaks that count toward your completion rate.
-- **Built-in tests.** Open **Tests…** in Settings to preview the overlay and notices or try the full break flow. Tests use the values currently entered in Settings without saving them or adding to your break history.
+- **Advance notice and gradual dimming.** A notice in the lower-right corner gives you time to finish the current task. When the break is due, a translucent overlay gradually dims the screen as a cue to look away.
+- **Mouse and keyboard dismissal.** Once the overlay has fully faded in, you can end the break at any time. Move the mouse beyond the configured distance or press a key to fade out the overlay.
+- **Full-screen delay and inactivity.** Breaks can be deferred while an app is in full screen. Leaving full screen within the delay limit starts the break. The timer can stop after a period of inactivity and start a new interval when you resume using the computer. It can also continue running during full-screen use.
+- **Break and display settings.** Set the break interval, target duration, and advance notice time. Advanced settings include opacity, fade durations, and notice display time.
+- **Break history.** Open the health summary from the tray menu to review up to 20 recent break records and see which breaks you completed.
+- **Built-in tests.** Open **Tests…** in Settings to preview notices and the overlay or run the full break sequence. Tests use the current form values without saving them or adding entries to the break history.
 
 ## Download and run
 
 1. Download `ScreenInterlude-<version>-Windows-x64.zip` from [Releases](https://github.com/slslllll/ScreenInterlude/releases/latest). The app supports 64-bit Windows 10 and Windows 11.
-2. Extract the ZIP to a folder you can write to, then run `ScreenInterlude.exe`. Settings opens on the first launch. Right-click the system tray icon to reopen Settings, take a break, or pause reminders.
+2. Extract the ZIP to a writable folder and run `ScreenInterlude.exe`. The Settings window opens on first launch. Right-click the system tray icon to open Settings, start a break, or pause reminders.
 
 ## Build from source
 
-Use a 64-bit MinGW-w64 toolchain with C++17 support and add `g++` and `windres` to your `PATH`. Open PowerShell in the repository root and run the following command.
+Add the `g++` and `windres` tools from a 64-bit MinGW-w64 toolchain with C++17 support to your `PATH`. Run this command in PowerShell from the repository root.
 
 ```powershell
 .\source\build-gcc.ps1

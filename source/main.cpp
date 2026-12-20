@@ -17,6 +17,7 @@
 #include <wtsapi32.h>
 #include <commctrl.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <climits>
 #include <cstdio>
@@ -55,7 +56,7 @@ struct Config {
  int fadeIn=10000, fadeOut=2000, toastIn=2000, toastOut=1000, toastHold=5;
  int maxDelay=10;
  bool fullscreen=true, missedNotice=true, loginNotice=false, fullscreenIdleExempt=true;
- bool autoCheckUpdates=false;
+ bool autoCheckUpdates=true;
  DWORD nextUpdateCheckDay=0;
  Language language=Language::English;
 } cfg;
@@ -161,10 +162,11 @@ bool fullscreenWaiting=false, fullscreenIdleActive=false;
 ULONGLONG eyeUseStart=0, eyeUseMs=0;
 unsigned missedBreaks=0, noticeEyeUseSeconds=0;
 ULONGLONG toastLeadMs=0;
-unsigned toastEyeUseSeconds=0;
+unsigned toastEyeUseSeconds=0, toastMissedCount=0;
 HWINEVENTHOOK foregroundWatch=nullptr, boundsWatch=nullptr;
 HWND watchedWindow=nullptr;
-bool fullscreenCheckQueued=false;
+bool fullscreenCheckQueued=false, watchInstallFullscreen=false;
+void requestInstallRetry();
 const Config& maskOptions() { return isMaskTest()?maskTestConfig:cfg; }
 const Config& toastOptions() { return isNoticeTest()?noticeTestConfig:cfg; }
 bool down[256]={}; POINT origin{};
@@ -366,7 +368,6 @@ void setActivityInput(bool enabled) {
   watchingActivity=true;
   activityInputRegistered=rawInput(true);
   workPointer.reset();
-  lastActivityAt=now();
   if(!activityInputRegistered) {
    LASTINPUTINFO input{sizeof(input)};
    if(GetLastInputInfo(&input))fallbackInputStamp=input.dwTime;
@@ -404,6 +405,7 @@ void resetWork(ULONGLONG t=now()) {
 }
 
 void refreshWorkTimer() {
+ requestInstallRetry();
  if(!host||sessionUnavailable()||pauseStarted||(phase!=Phase::Work&&phase!=Phase::Preview))return;
  setActivityInput(true);
  if(sessionAwayTick&&activityInputRegistered)KillTimer(host,HEARTBEAT);
@@ -918,6 +920,7 @@ void destroyOverlay(Overlay& overlay) {
 }
 
 void destroyToast() {
+ if(toast)requestInstallRetry();
  toastFrameAt=0;
  armAnimationTimer();
  destroyOverlay(toastOverlay);
@@ -992,7 +995,8 @@ void finishRest() {
   phase=Phase::Work;
   resetWork();
  }
- beginEyeUse(now());
+ lastActivityAt=now();
+ beginEyeUse(lastActivityAt);
  refreshWorkTimer();
  restKind=RestKind::Scheduled;
  if(restore&&previous&&IsWindow(previous))SetForegroundWindow(previous);
@@ -1168,9 +1172,14 @@ std::wstring toastTitle(const Config& options) {
    options.maxDelay);
   return title;
  }
- Text id=isMissedNotice()?(isNoticeTest()?Text::MissedTestTitle:Text::MissedTitle):
-  (isNoticeTest()?Text::NoticeTestTitle:Text::NoticeTitle);
- return tr(id,options.language);
+ if(isMissedNotice()) {
+  if(isNoticeTest())return tr(Text::MissedTestTitle,options.language);
+  if(toastMissedCount==1)return tr(Text::MissedTitle,options.language);
+  wchar_t title[96]{};
+  swprintf(title,std::size(title),tr(Text::MissedPluralTitle,options.language),toastMissedCount);
+  return title;
+ }
+ return tr(isNoticeTest()?Text::NoticeTestTitle:Text::NoticeTitle,options.language);
 }
 
 bool drawToastText() {
@@ -1249,7 +1258,10 @@ void showToast(NoticeKind kind,const Config& options=cfg,ULONGLONG previewOverri
   toastLeadMs=kind==NoticeKind::Test?(previewOverride?previewOverride:previewLeadMs(view)):
    (deadline>toastStart?deadline-toastStart:0);
  }
- if(isMissedNotice())toastEyeUseSeconds=kind==NoticeKind::MissedTest?unsigned(view.work)*60:noticeEyeUseSeconds;
+ if(isMissedNotice()) {
+  toastMissedCount=kind==NoticeKind::MissedTest?1:missedBreaks;
+  toastEyeUseSeconds=kind==NoticeKind::MissedTest?unsigned(view.work)*60:noticeEyeUseSeconds;
+ }
  toastFadeOutAt=isIdleNotice(kind)?0:toastStart+view.toastIn+ULONGLONG(view.toastHold)*1000;
  toastVisibility=view.toastIn==0?1.0:0.0;
  toastExitVisibility=1.0;
@@ -1544,9 +1556,13 @@ bool handleFullscreenReminder(ULONGLONG t,bool fullscreen) {
  }
  if(fullscreen) {
   if(!fullscreenDeferredAt) {
-   cancelPreview();
    fullscreenWaiting=t<nextRestAt();
-   if(fullscreenWaiting)return true;
+   if(fullscreenWaiting) {
+    // A temporary fullscreen window can hide the toast without rearming the preview.
+    if(toast&&noticeKind==NoticeKind::Regular)destroyToast();
+    return true;
+   }
+   cancelPreview();
    fullscreenDeferredAt=t;
    cancelTestFlow();
    showToast(NoticeKind::Deferred);
@@ -1615,8 +1631,8 @@ void scheduleRest(ULONGLONG t,ULONGLONG idle,ULONGLONG limit=0) {
 
 void updateFullscreenWatch() {
  bool watchReminder=cfg.fullscreen&&(fullscreenWaiting||fullscreenDeferredAt||phase==Phase::Preview);
- if(testMode||!isWorking()||idleLatched||sessionUnavailable()||sessionAwayTick||pauseStarted||
-  (!fullscreenIdleActive&&!watchReminder)) {
+ bool watchBreak=isWorking()&&!idleLatched&&!pauseStarted&&(fullscreenIdleActive||watchReminder);
+ if(testMode||sessionUnavailable()||sessionAwayTick||(!watchBreak&&!watchInstallFullscreen)) {
   stopFullscreenWatch();
   return;
  }
@@ -1757,6 +1773,9 @@ bool updateCheckInProgress=false, updateCheckRequested=false;
 bool scheduledUpdateCheck=false;
 DWORD failedUpdateDay=0;
 bool downloadingUpdate=false, manualInstall=false;
+// Only one check runs at a time. Publish the worker's metadata before waking the UI.
+updates::Result checkedRelease;
+std::atomic<bool> releaseReady{false};
 std::wstring updateStage, cleanupStage;
 unsigned cleanupAttempts=0;
 void scheduleUpdateCheck(bool checkIfDue=false);
@@ -1800,6 +1819,10 @@ void finishDailyUpdateCheck(bool success) {
 }
 
 void abandonUpdate(Text error) {
+ if(watchInstallFullscreen) {
+  watchInstallFullscreen=false;
+  updateFullscreenWatch();
+ }
  bool manual=manualInstall;
  KillTimer(host,APPLY_UPDATE);
  updates::discardStage(updateStage);
@@ -1815,18 +1838,18 @@ void abandonUpdate(Text error) {
 struct UpdateDownloadRequest {
  HWND window;
  std::wstring stage;
- updates::Version version;
+ updates::Result release;
 };
 
 DWORD WINAPI updateDownloadWorker(void* data) {
  auto* request=static_cast<UpdateDownloadRequest*>(data);
- auto result=updates::downloadUpdate(request->stage,request->version);
+ auto result=updates::downloadUpdate(request->stage,request->release);
  if(!PostMessageW(request->window,UPDATE_DOWNLOADED,WPARAM(result),0))updates::discardStage(request->stage);
  delete request;
  return 0;
 }
 
-void startUpdateDownload(const updates::Version& latest,bool manual) {
+void startUpdateDownload(const updates::Result& release,bool manual) {
  if(!updateStage.empty())return;
  manualInstall=manual;
  updateStage=updates::newStage(executablePath);
@@ -1834,7 +1857,7 @@ void startUpdateDownload(const updates::Version& latest,bool manual) {
   abandonUpdate(Text::InstallUpdateFailed);
   return;
  }
- auto* request=new(std::nothrow) UpdateDownloadRequest{host,updateStage,latest};
+ auto* request=new(std::nothrow) UpdateDownloadRequest{host,updateStage,release};
  HANDLE worker=request?CreateThread(nullptr,0,updateDownloadWorker,request,0,nullptr):nullptr;
  if(!worker) {
   delete request;
@@ -1846,14 +1869,16 @@ void startUpdateDownload(const updates::Version& latest,bool manual) {
  updateCheckButton();
 }
 
-void showUpdateResult(updates::Status status,const updates::Version& latest) {
+void showUpdateResult(updates::Result release) {
+ const auto& latest=release.version;
+ auto status=release.status;
  bool manual=updateCheckRequested, automatic=scheduledUpdateCheck&&cfg.autoCheckUpdates;
  scheduledUpdateCheck=updateCheckRequested=updateCheckInProgress=false;
  updateCheckButton();
  const auto& current=currentVersion();
  bool available=status==updates::Status::Found&&current!=updates::Version{}&&latest>current;
  if(automatic&&available) {
-  startUpdateDownload(latest,false);
+  startUpdateDownload(release,false);
   return;
  }
  if(automatic)finishDailyUpdateCheck(status!=updates::Status::Failed);
@@ -1861,7 +1886,7 @@ void showUpdateResult(updates::Status status,const updates::Version& latest) {
   if(manual) {
    std::wstring prompt=formatVersionMessage(Text::NewVersionAvailable,latest);
    if(MessageBoxW(settings?settings:host,prompt.c_str(),tr(Text::CheckUpdates),MB_YESNO|MB_DEFBUTTON2|MB_ICONINFORMATION)==IDYES)
-    startUpdateDownload(latest,true);
+    startUpdateDownload(release,true);
   }
  } else if(manual) {
   Text message=status==updates::Status::NoRelease?Text::NoPublishedRelease:Text::UpdateCheckFailed;
@@ -1872,9 +1897,9 @@ void showUpdateResult(updates::Status status,const updates::Version& latest) {
 }
 
 DWORD WINAPI updateCheckWorker(void* window) {
- const auto result=updates::latestRelease();
- PostMessageW(static_cast<HWND>(window),UPDATE_RESULT,MAKEWPARAM(unsigned(result.status),result.version[0]),
-  MAKELPARAM(result.version[1],result.version[2]));
+ checkedRelease=updates::latestRelease();
+ releaseReady.store(true,std::memory_order_release);
+ PostMessageW(static_cast<HWND>(window),UPDATE_RESULT,0,0);
  return 0;
 }
 
@@ -1885,7 +1910,7 @@ void beginUpdateCheck(bool manual) {
  if(updateCheckInProgress)return;
  HANDLE worker=CreateThread(nullptr,0,updateCheckWorker,host,0,nullptr);
  if(!worker) {
-  showUpdateResult(updates::Status::Failed,{});
+  showUpdateResult({});
   return;
  }
  CloseHandle(worker);
@@ -2184,11 +2209,10 @@ void layoutSettings(HWND w,bool listOnly=false) {
     int checkWidth=std::min(px(124+fontExtra),std::max(1,labelWidth*2/5));
     int checkX=margin+labelWidth-checkWidth;
     int controlHeight=updateRow-px(5);
-    place(GetDlgItem(settingsList,autoUpdateId),margin,y,std::max(1,checkX-margin-px(8)),controlHeight);
+    place(GetDlgItem(settingsList,versionId),margin,y+px(5),std::max(1,checkX-margin-px(8)),controlHeight-px(5));
     place(GetDlgItem(settingsList,checkUpdateId),checkX,y,checkWidth,controlHeight);
     y+=updateRow;
-    place(GetDlgItem(settingsList,versionId),margin,y+px(4),labelWidth,choice-px(4));
-    y+=choice;
+    checkbox(autoUpdateId);
    }
   }
  });
@@ -2305,7 +2329,7 @@ void applySettingsLanguage(HWND w) {
  SetDlgItemTextW(settingsList,autoUpdateId,tr(Text::AutoCheckUpdates));
  SetDlgItemTextW(settingsList,versionId,currentVersionCaption().c_str());
  updateCheckButton();
- SetDlgItemTextW(w,IDOK,tr(Text::SaveSettings));
+ SetDlgItemTextW(w,IDOK,tr(saveFeedbackUntil>now()?Text::Saved:Text::SaveSettings));
  if(testWindow) {
   applyTestLanguage(testWindow);
   layoutTestPage(testWindow);
@@ -2342,7 +2366,7 @@ bool readSettingsDraft(HWND w,SettingsInput use,Config& draft) {
    if(f.advanced&&!settingsAdvanced)setAdvancedSettings(w,true);
    if(!testMode) {
     wchar_t message[256]{};
-    if(f.member==&Config::idle)wcscpy(message,tr(Text::IdleRange));
+    if(f.member==&Config::idle)swprintf(message,std::size(message),tr(Text::IdleRange),max);
     else swprintf(message,256,tr(Text::CheckRange),tr(f.label),f.min,max);
     MessageBoxW(w,message,tr(Text::InvalidValue),MB_OK|MB_ICONWARNING);
    }
@@ -2353,12 +2377,11 @@ bool readSettingsDraft(HWND w,SettingsInput use,Config& draft) {
   draft.*member=value*f.unit;
  }
  if(use==SettingsInput::Save)draft.fullscreenIdleExempt=settingsChecked(fullscreenIdleId);
- draft.language=settingsLanguage();
  return true;
 }
 
 bool settingsChanged() {
- if(settingsLanguage()!=cfg.language||settingsChecked(fullscreenId)!=cfg.fullscreen||
+ if(settingsChecked(fullscreenId)!=cfg.fullscreen||
   settingsChecked(fullscreenIdleId)!=cfg.fullscreenIdleExempt||
   settingsChecked(autoUpdateId)!=cfg.autoCheckUpdates||
   settingsChecked(missedNoticeId)!=cfg.missedNotice||settingsChecked(startupId)!=savedStartup||
@@ -2371,6 +2394,10 @@ bool settingsChanged() {
  return false;
 }
 
+void requestInstallRetry() {
+ if(host&&!downloadingUpdate&&!updateStage.empty())SetTimer(host,APPLY_UPDATE,1,nullptr);
+}
+
 void tryInstallUpdate() {
  KillTimer(host,APPLY_UPDATE);
  if(updateStage.empty()||downloadingUpdate)return;
@@ -2379,10 +2406,16 @@ void tryInstallUpdate() {
   return;
  }
  ULONGLONG t=now();
- if(phase!=Phase::Work||toast||idleLatched||fullscreenDeferredAt||fullscreenWaiting||
+ bool busy=phase!=Phase::Work||toast||idleLatched||fullscreenDeferredAt||fullscreenWaiting||
   sessionUnavailable()||sessionAwayTick||testWindow||(!pauseStarted&&nextRestAt()<=t+10000)||
-  (settings&&(!manualInstall||settingsChanged()))||(!manualInstall&&fullscreenWindow(GetForegroundWindow()))) {
-  SetTimer(host,APPLY_UPDATE,5000,nullptr);
+  (settings&&(!manualInstall||settingsChanged()));
+ bool fullscreen=!busy&&!manualInstall&&fullscreenWindow(GetForegroundWindow());
+ if(fullscreen!=watchInstallFullscreen) {
+  watchInstallFullscreen=fullscreen;
+  updateFullscreenWatch();
+ }
+ if(busy||fullscreen) {
+  SetTimer(host,APPLY_UPDATE,60000,nullptr);
   return;
  }
  updates::ResumeState state{t,scheduledRestAt,lastActivityAt,eyeUseStart,eyeUseMs,pauseStarted,manualInstall?0u:1u};
@@ -2400,17 +2433,39 @@ void updateSettingsCaption(HWND w) {
  SetWindowTextW(w,caption.c_str());
 }
 
+void switchSettingsLanguage(HWND w) {
+ Language language=settingsLanguage();
+ if(language==cfg.language)return;
+ if(!WritePrivateProfileStringW(L"EyeRest",L"Language",languageKey(language),ini.c_str())) {
+  SendDlgItemMessageW(settingsList,languageId,CB_SETCURSEL,WPARAM(cfg.language),0);
+  if(!testMode)MessageBoxW(w,tr(Text::ConfigWriteFailed),appCaption(Text::SaveFailed).c_str(),MB_OK|MB_ICONWARNING);
+  return;
+ }
+ cfg.language=maskTestConfig.language=noticeTestConfig.language=flowConfig.language=language;
+ applySettingsLanguage(w);
+ layoutSettings(w,true);
+ updateSettingsCaption(w);
+ refreshHistoryWindow();
+ trayTip();
+ for(const Overlay& mask:masks)SetWindowTextW(mask.background,appCaption(Text::Break,language).c_str());
+ repaintText();
+ if(toast) {
+  SetWindowTextW(toast,appCaption(Text::Notice,language).c_str());
+  drawToastText();
+ }
+}
+
 void fillSettingsDefaults(HWND w) {
  Config defaults;
  updatingSettingsForm=true;
  for(const Field& f:fields)
   SetDlgItemTextW(settingsList,f.id,std::to_wstring(defaults.*f.member/f.unit).c_str());
- SendDlgItemMessageW(settingsList,fullscreenId,BM_SETCHECK,BST_CHECKED,0);
- SendDlgItemMessageW(settingsList,fullscreenIdleId,BM_SETCHECK,BST_CHECKED,0);
- SendDlgItemMessageW(settingsList,missedNoticeId,BM_SETCHECK,BST_CHECKED,0);
+ SendDlgItemMessageW(settingsList,fullscreenId,BM_SETCHECK,defaults.fullscreen?BST_CHECKED:BST_UNCHECKED,0);
+ SendDlgItemMessageW(settingsList,fullscreenIdleId,BM_SETCHECK,defaults.fullscreenIdleExempt?BST_CHECKED:BST_UNCHECKED,0);
+ SendDlgItemMessageW(settingsList,missedNoticeId,BM_SETCHECK,defaults.missedNotice?BST_CHECKED:BST_UNCHECKED,0);
  SendDlgItemMessageW(settingsList,startupId,BM_SETCHECK,BST_UNCHECKED,0);
- SendDlgItemMessageW(settingsList,loginNoticeId,BM_SETCHECK,BST_UNCHECKED,0);
- SendDlgItemMessageW(settingsList,autoUpdateId,BM_SETCHECK,BST_UNCHECKED,0);
+ SendDlgItemMessageW(settingsList,loginNoticeId,BM_SETCHECK,defaults.loginNotice?BST_CHECKED:BST_UNCHECKED,0);
+ SendDlgItemMessageW(settingsList,autoUpdateId,BM_SETCHECK,defaults.autoCheckUpdates?BST_CHECKED:BST_UNCHECKED,0);
  updatingSettingsForm=false;
  showDelaySettings();
  showStartupChildren();
@@ -2451,6 +2506,19 @@ void fitSettings(HWND w,HMONITOR monitor,UINT dpi,const RECT* proposed=nullptr) 
   std::clamp(y,int(work.top),int(work.bottom)-height),width,height,SWP_NOZORDER|SWP_NOACTIVATE);
 }
 
+void scrollSettings(HWND list,int target) {
+ // SetScrollInfo clamps to the current page, including when tabbing into a field.
+ SCROLLINFO scroll{sizeof(scroll),SIF_POS};
+ scroll.nPos=target;
+ int next=SetScrollInfo(list,SB_VERT,&scroll,TRUE);
+ int dy=settingsScroll-next;
+ if(!dy)return;
+ settingsScroll=next;
+ for(RECT* guide:{&delayGuide,&startupGuide,&fullscreenIdleGuide})OffsetRect(guide,0,dy);
+ // A null scroll rectangle moves every child, including rows outside the viewport.
+ ScrollWindow(list,0,dy,nullptr,nullptr);
+}
+
 LRESULT CALLBACK SettingsListProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
  HWND parent=GetParent(w);
  if(msg==WM_PAINT) {
@@ -2467,7 +2535,12 @@ LRESULT CALLBACK SettingsListProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
   SetBkColor(dc,GetSysColor(COLOR_WINDOW));
   return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
  }
- if(parent==settings&&!updatingSettingsForm&&msg==WM_COMMAND&&(HIWORD(wp)==EN_CHANGE||HIWORD(wp)==CBN_SELCHANGE||
+ if(parent==settings&&!updatingSettingsForm&&msg==WM_COMMAND&&
+  LOWORD(wp)==languageId&&HIWORD(wp)==CBN_SELCHANGE) {
+  switchSettingsLanguage(parent);
+  return 0;
+ }
+ if(parent==settings&&!updatingSettingsForm&&msg==WM_COMMAND&&(HIWORD(wp)==EN_CHANGE||
   (HIWORD(wp)==BN_CLICKED&&(LOWORD(wp)==fullscreenId||LOWORD(wp)==missedNoticeId||
    LOWORD(wp)==startupId||LOWORD(wp)==loginNoticeId||LOWORD(wp)==fullscreenIdleId||LOWORD(wp)==autoUpdateId))))
   updateSettingsCaption(parent);
@@ -2488,10 +2561,8 @@ LRESULT CALLBACK SettingsListProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
    GetWindowRect(reinterpret_cast<HWND>(lp),&field);
    MapWindowPoints(nullptr,w,reinterpret_cast<POINT*>(&field),2);
    GetClientRect(w,&area);
-   if(field.top<0)settingsScroll+=field.top-scale(parent,4);
-   else if(field.bottom>area.bottom)settingsScroll+=field.bottom-area.bottom+scale(parent,4);
-   else return 0;
-   layoutSettings(parent,true);
+   if(field.top<0)scrollSettings(w,settingsScroll+field.top-scale(parent,4));
+   else if(field.bottom>area.bottom)scrollSettings(w,settingsScroll+field.bottom-area.bottom+scale(parent,4));
    return 0;
  }
  if(msg==WM_VSCROLL||msg==WM_MOUSEWHEEL) {
@@ -2512,10 +2583,7 @@ LRESULT CALLBACK SettingsListProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
    case SB_BOTTOM:target=last;break;
   }
   target=std::clamp(target,si.nMin,last);
-  if(target!=si.nPos) {
-   settingsScroll=target;
-   layoutSettings(parent,true);
-  }
+  if(target!=si.nPos)scrollSettings(w,target);
   return 0;
  }
  return DefWindowProcW(w,msg,wp,lp);
@@ -2527,7 +2595,7 @@ bool saveSettings(HWND w) {
  next.fullscreen=settingsChecked(fullscreenId);
  next.missedNotice=settingsChecked(missedNoticeId);
  next.autoCheckUpdates=settingsChecked(autoUpdateId);
- if(next.autoCheckUpdates!=cfg.autoCheckUpdates)
+ if(next.autoCheckUpdates!=cfg.autoCheckUpdates||(next.autoCheckUpdates&&!next.nextUpdateCheckDay))
   next.nextUpdateCheckDay=next.autoCheckUpdates?updates::dayNumber(updates::localTime()):0;
  bool startupEnabled=settingsChecked(startupId);
  next.loginNotice=settingsChecked(loginNoticeId);
@@ -2550,17 +2618,6 @@ bool saveSettings(HWND w) {
  if(cfg.work!=before.work)resetWork();
  if(!cfg.missedNotice&&noticeKind==NoticeKind::Missed)destroyToast();
  if(cfg.autoCheckUpdates!=before.autoCheckUpdates)scheduleUpdateCheck();
- if(cfg.language!=before.language) {
-  applySettingsLanguage(w);
-  refreshHistoryWindow();
-  trayTip();
-  for(const Overlay& mask:masks)SetWindowTextW(mask.background,appCaption(Text::Break,maskOptions().language).c_str());
-  repaintText();
-  if(toast) {
-   SetWindowTextW(toast,appCaption(Text::Notice,toastOptions().language).c_str());
-   drawToastText();
-  }
- }
  refreshWorkTimer();
  saveFeedbackUntil=now()+saveFeedbackMs;
  if(SetTimer(w,saveFeedbackTimer,UINT(saveFeedbackMs),nullptr))
@@ -2702,6 +2759,7 @@ LRESULT CALLBACK TestWindowProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
   if(testTip)DestroyWindow(testTip);
   testTip=nullptr;
   testWindow=nullptr;
+  requestInstallRetry();
   if(testFlow!=TestFlow::ActiveMask)cancelTestFlow();
   if(testFont){DeleteObject(testFont);testFont=nullptr;}
   if(testHeadingFont){DeleteObject(testHeadingFont);testHeadingFont=nullptr;}
@@ -2763,7 +2821,7 @@ LRESULT CALLBACK SettingsProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
    if(original)editProc=reinterpret_cast<WNDPROC>(original);
   };
   auto checkbox=[&](int id,bool checked,DWORD style=0,bool visible=true) {
-   HWND button=control(settingsList,L"BUTTON",nullptr,BS_AUTOCHECKBOX|BS_NOTIFY|WS_TABSTOP|style,id,visible);
+   HWND button=control(settingsList,L"BUTTON",nullptr,BS_AUTOCHECKBOX|BS_LEFTTEXT|BS_LEFT|BS_NOTIFY|WS_TABSTOP|style,id,visible);
    SendMessageW(button,BM_SETCHECK,checked?BST_CHECKED:BST_UNCHECKED,0);
   };
   for(const SettingsGroup& group:settingsGroups) {
@@ -2797,13 +2855,11 @@ LRESULT CALLBACK SettingsProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
   savedStartup=startupTargetsThisCopy(startupTarget);
   offerStartupSwitch=!savedStartup&&!startupTarget.empty();
   checkbox(startupId,savedStartup);
-  HWND loginNotice=control(settingsList,L"BUTTON",nullptr,BS_AUTOCHECKBOX|BS_MULTILINE|BS_NOTIFY|WS_TABSTOP,
-   loginNoticeId,savedStartup);
-  SendMessageW(loginNotice,BM_SETCHECK,cfg.loginNotice?BST_CHECKED:BST_UNCHECKED,0);
+  checkbox(loginNoticeId,cfg.loginNotice,BS_MULTILINE,savedStartup);
   control(settingsList,L"BUTTON",nullptr,BS_MULTILINE|BS_NOTIFY|WS_TABSTOP,switchStartupId,savedStartup&&offerStartupSwitch);
-  checkbox(autoUpdateId,cfg.autoCheckUpdates,BS_MULTILINE);
-  control(settingsList,L"BUTTON",nullptr,BS_MULTILINE|BS_NOTIFY|WS_TABSTOP,checkUpdateId);
   control(settingsList,L"STATIC",nullptr,SS_NOPREFIX,versionId);
+  control(settingsList,L"BUTTON",nullptr,BS_MULTILINE|BS_NOTIFY|WS_TABSTOP,checkUpdateId);
+  checkbox(autoUpdateId,cfg.autoCheckUpdates,BS_MULTILINE);
   control(w,L"BUTTON",nullptr,WS_TABSTOP,openTestsId);
   control(w,L"BUTTON",nullptr,BS_MULTILINE|WS_TABSTOP,defaultsId);
   control(w,L"BUTTON",nullptr,BS_DEFPUSHBUTTON|WS_TABSTOP,IDOK);
@@ -2905,6 +2961,7 @@ LRESULT CALLBACK SettingsProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
   if(settingsTip)DestroyWindow(settingsTip);
   settingsTip=nullptr;
   settings=nullptr;
+  requestInstallRetry();
   cancelTestFlow();
   settingsList=nullptr;
   if(settingsFont){DeleteObject(settingsFont);settingsFont=nullptr;}
@@ -3120,6 +3177,7 @@ void toggleUserPause(ULONGLONG t=now()) {
   if(previewRestAt)previewRestAt+=pausedFor;
   if(fullscreenDeferredAt)fullscreenDeferredAt+=pausedFor;
   pauseStarted=0;
+  lastActivityAt=t;
   if(idleLatched)resetWork(t);
   beginEyeUse(t);
   refreshWorkTimer();
@@ -3137,6 +3195,7 @@ void toggleUserPause(ULONGLONG t=now()) {
  updateWindowIcon(settings);
  updateWindowIcon(testWindow);
  updateWindowIcon(historyWindow);
+ requestInstallRetry();
  trayTip(true,true);
 }
 
@@ -3238,6 +3297,7 @@ void refreshSession() {
   if(sessionUnlocked)resumeSession(t,GetTickCount64());
   refreshWorkTimer();
  } else if(!scheduledRestAt) {
+  lastActivityAt=t;
   resetWork(t);
   beginEyeUse(t);
   refreshWorkTimer();
@@ -3252,25 +3312,72 @@ void handleActivity(bool key,const POINT* cursor) {
  if(!key&&(!cursor||!workPointer.passedDistance(*cursor,cfg.mouse)))return;
  if(cursor)workPointer.reset(*cursor);
  ULONGLONG t=now();
- fullscreenIdleActive=false;
- lastActivityAt=t;
  if(sessionAwayTick) {
   resumeSession(t,GetTickCount64());
   refreshWorkTimer();
   trayTip();
   return;
  }
- if(!idleLatched)return;
+ // Input can be delivered before the timer that would latch inactivity.
+ ULONGLONG idle=t-std::min(t,lastActivityAt);
+ bool expired=false;
+ if(!idleLatched&&isWorking()&&lastActivityAt&&idle>=idleLimitMs()) {
+  auto limit=workIdleLimit(t,idle,GetForegroundWindow());
+  expired=idle>=limit;
+ }
+ lastActivityAt=t;
+ fullscreenIdleActive=false;
+ if(!idleLatched&&!expired)return;
+ if(expired) {
+  resetEyeUse();
+  cancelPreview();
+  cancelTestFlow();
+ }
  resetWork(t);
  beginEyeUse(t);
  refreshWorkTimer();
  trayTip();
 }
 
+void handleRawInput(LPARAM data,const POINT& point) {
+ if(!armed&&!activityInputRegistered)return;
+ RAWINPUT input{};
+ UINT size=sizeof(input);
+ if(GetRawInputData(reinterpret_cast<HRAWINPUT>(data),RID_INPUT,&input,&size,sizeof(RAWINPUTHEADER))==UINT(-1))
+  return;
+ if(activityInputRegistered) {
+  if(input.header.dwType==RIM_TYPEKEYBOARD&&!(input.data.keyboard.Flags&RI_KEY_BREAK))
+   handleActivity(true,nullptr);
+  else if(input.header.dwType==RIM_TYPEMOUSE) {
+   const RAWMOUSE& mouse=input.data.mouse;
+   if(mouse.lLastX||mouse.lLastY||(mouse.usFlags&MOUSE_MOVE_ABSOLUTE))
+    handleActivity(false,&point);
+  }
+  return;
+ }
+ if(input.header.dwType==RIM_TYPEKEYBOARD) {
+  UINT key=input.data.keyboard.VKey;
+  if(key<256) {
+   bool released=(input.data.keyboard.Flags&RI_KEY_BREAK)!=0;
+   bool firstPress=!released&&!down[key];
+   down[key]=!released;
+   if(firstPress)beginExit(now());
+  }
+ } else if(input.header.dwType==RIM_TYPEMOUSE&&passedMouseDistance(origin,point,maskOptions().mouse,inputDpi)) {
+  beginExit(now());
+ }
+}
+
 LRESULT CALLBACK HostProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
  static UINT taskbar=RegisterWindowMessageW(L"TaskbarCreated");
  if(msg==taskbar){trayIcon(w,NIM_ADD);lastTrayTip.clear();trayTip(true);return 0;}
  switch(msg) {
+ case WM_INPUT: {
+  // Native menus and modal dialogs dispatch input through their own message loop.
+  POINT cursor{};
+  if(GetCursorPos(&cursor))handleRawInput(lp,cursor);
+  return DefWindowProcW(w,msg,wp,lp);
+ }
  case WM_TIMER:
   if(wp==HEARTBEAT)heartbeat();
   else if(wp==ANIMATE&&!animationPending)dispatchAnimations(true);
@@ -3298,8 +3405,7 @@ LRESULT CALLBACK HostProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
   if(lp==WM_RBUTTONUP||lp==WM_CONTEXTMENU)trayMenu();
   return 0;
  case UPDATE_RESULT:
-  if(updateCheckInProgress)showUpdateResult(static_cast<updates::Status>(LOWORD(wp)),
-   {HIWORD(wp),LOWORD(lp),HIWORD(lp),0});
+  if(updateCheckInProgress&&releaseReady.exchange(false,std::memory_order_acquire))showUpdateResult(checkedRelease);
   return 0;
  case UPDATE_DOWNLOADED:
   if(downloadingUpdate&&!updateStage.empty()) {
@@ -3313,36 +3419,12 @@ LRESULT CALLBACK HostProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
   return 0;
  case CHECK_FULLSCREEN:
   fullscreenCheckQueued=false;
+  if(watchInstallFullscreen) {
+   updateFullscreenWatch();
+   requestInstallRetry();
+  }
   if(foregroundWatch||boundsWatch)refreshWorkTimer();
   return 0;
- case WM_INPUT: {
-  if(!armed&&!activityInputRegistered)return DefWindowProcW(w,msg,wp,lp);
-  RAWINPUT input{};
-  UINT size=sizeof(input);
-  if(GetRawInputData(reinterpret_cast<HRAWINPUT>(lp),RID_INPUT,&input,&size,sizeof(RAWINPUTHEADER))==UINT(-1))
-   return DefWindowProcW(w,msg,wp,lp);
-  if(activityInputRegistered) {
-   if(input.header.dwType==RIM_TYPEKEYBOARD&&!(input.data.keyboard.Flags&RI_KEY_BREAK))
-    handleActivity(true,nullptr);
-   else if(input.header.dwType==RIM_TYPEMOUSE) {
-    const RAWMOUSE& mouse=input.data.mouse;
-    POINT cursor{};
-    if((mouse.lLastX||mouse.lLastY||(mouse.usFlags&MOUSE_MOVE_ABSOLUTE))&&GetCursorPos(&cursor))
-     handleActivity(false,&cursor);
-   }
-   return DefWindowProcW(w,msg,wp,lp);
-  }
-  if(input.header.dwType==RIM_TYPEKEYBOARD) {
-   UINT key=input.data.keyboard.VKey;
-   if(key<256) {
-    bool released=(input.data.keyboard.Flags&RI_KEY_BREAK)!=0;
-    bool firstPress=!released&&!down[key];
-    down[key]=!released;
-    if(firstPress)beginExit(now());
-   }
- } else if(input.header.dwType==RIM_TYPEMOUSE&&maskMouseMoved())beginExit(now());
-  return DefWindowProcW(w,msg,wp,lp);
- }
  case WM_WTSSESSION_CHANGE:
   if(wp==WTS_SESSION_LOCK||wp==WTS_SESSION_UNLOCK) {
    locked=wp==WTS_SESSION_LOCK;
@@ -3391,6 +3473,7 @@ LRESULT CALLBACK HostProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
   return 0;
  case WM_DESTROY:
   if(!updateStage.empty())updates::discardStage(updateStage);
+  updateStage.clear();
   cancelTestFlow();
   stopFullscreenWatch();
   setActivityInput(false);
@@ -3537,6 +3620,11 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,LPWSTR args,int) {
    if(!PeekMessageW(&msg,nullptr,0,0,PM_REMOVE))continue;
   } else if(GetMessageW(&msg,nullptr,0,0)<=0)break;
   if(msg.message==WM_QUIT)break;
+  if(msg.message==WM_INPUT&&msg.hwnd==host) {
+   handleRawInput(msg.lParam,msg.pt);
+   DefWindowProcW(host,WM_INPUT,msg.wParam,msg.lParam);
+   continue;
+  }
   if((!settings||!IsDialogMessageW(settings,&msg))&&(!testWindow||!IsDialogMessageW(testWindow,&msg))) {
    TranslateMessage(&msg);
    DispatchMessageW(&msg);
